@@ -1960,6 +1960,7 @@ public:
     }
     std::size_t documentCount() const override { return documents_.size(); }
     bool openFile(const std::filesystem::path& path) override { return openModelPath(path); }
+    bool applyPending() override { return applyPendingInspector(); }
     neogff::GffModel* activeModel() override { return hasActiveDocument() ? &model() : nullptr; }
     void refreshActiveDocument() override { if (hasActiveDocument()) refreshAll(); }
     void setAppearance(bool dark, double scale) override { darkMode_=dark; fontScale_=scale; applyDarkMode(); }
