@@ -1,4 +1,5 @@
 #include "DLGEditorPanel.hpp"
+#include "NeoLocalizedText.hpp"
 #include <neoshared/GffResourceDocument.hpp>
 #include "core/AppModel.hpp"
 #include "core/GffJson.hpp"
@@ -822,7 +823,8 @@ private:
 class LocalizedTextEditor final : public wxPanel {
 public:
     LocalizedTextEditor(wxWindow* parent, std::function<void()> relayout,
-                        std::function<void(wxWindow*)> styleRow, std::function<void()> changed)
+                        std::function<void(wxWindow*)> styleRow, std::function<void()> changed,
+                        std::function<void()> editText)
         : wxPanel(parent, wxID_ANY), relayout_(std::move(relayout)),
           styleRow_(std::move(styleRow)), changed_(std::move(changed)) {
         single_ = new ResizableInspectorText(this, "NeoDLG local text", 0, relayout_, 110);
@@ -839,6 +841,9 @@ public:
         auto* root = new wxBoxSizer(wxVERTICAL);
         root->Add(single_, 0, wxEXPAND);
         root->Add(multiple_, 0, wxEXPAND);
+        auto* localized = new wxButton(this, wxID_ANY, "Edit text...");
+        root->Add(localized, 0, wxTOP, FromDIP(4));
+        localized->Bind(wxEVT_BUTTON, [editText](wxCommandEvent&) { editText(); });
         SetSizer(root);
         multiple_->Hide();
         add_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
@@ -881,8 +886,7 @@ public:
             const auto found = std::find_if(result.begin(), result.end(),
                 [](const auto& substring) { return substring.stringid == 0; });
             if (found != result.end()) {
-                if (text.empty()) result.erase(found);
-                else found->SetString(neogff::encodeGffText(wxui::toStd(text)));
+                found->SetString(neogff::encodeGffText(wxui::toStd(text)));
             } else if (!text.empty()) {
                 result.emplace_back(0, neogff::encodeGffText(wxui::toStd(text)));
             }
@@ -3396,7 +3400,7 @@ private:
                 neoview::applyFontScale(row, fontScale_);
                 bindInspectorWheelForwarding(row);
                 bindInspectorEdits(row, 1);
-            }, [this]() { markInspectorEdited(1); });
+            }, [this]() { markInspectorEdited(1); }, [this]() { editLocalizedNode(); });
         nodeLocalText_->SetMultiLanguage(multiLanguage_);
         form->Add(nodeLocalText_, 0, wxEXPAND);
         nodeResolvedText_ = addResizableInspectorText(page, form, "Resolved TLK text:",
@@ -4887,6 +4891,28 @@ private:
             audioPreview_.play(installation.installPath, resref);
 #endif
             setModuleStatusText("Playing " + resref, 1);
+        } catch (const std::exception& ex) { wxui::showError(this, ex); }
+    }
+
+    void editLocalizedNode() {
+        try {
+            if (!applyPendingInspector()) return;
+            const auto ref = *activeDocument().selectedNode;
+            const auto document = dialogue();
+            const auto* source = document.node(ref)->GetFieldByLabel("Text");
+            const auto current = source ? dynamic_cast<const GffLocalizedStringField&>(*source) : GffLocalizedStringField("Text", 0xffffffffu);
+            const auto flavor = effectiveDialogueFlavor(document);
+            neoloc::Context context{flavor == DlgFlavor::Kotor ? neoloc::Game::Kotor1 : neoloc::Game::Kotor2,
+                &model().tlk(), {}, context_.resolveResource};
+            if (auto result = neoloc::edit(this, "Dialogue text", current, std::move(context))) {
+                mutate("Edit localized dialogue text", [&] {
+                    auto edited = dialogue();
+                    auto value = edited.text(ref);
+                    value.strref = result->strref;
+                    value.localStrings = result->substrings;
+                    edited.setText(ref, value);
+                });
+            }
         } catch (const std::exception& ex) { wxui::showError(this, ex); }
     }
 
