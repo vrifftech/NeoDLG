@@ -1891,6 +1891,7 @@ enum : int {
     ID_MoveLinkDown,
     ID_ConversationProperties,
     ID_Validate,
+    ID_ConversationPreview,
     ID_FindNext,
     ID_ImportXml,
     ID_ImportJson,
@@ -1967,6 +1968,16 @@ public:
     bool applyPending() override { return applyPendingInspector(); }
     neogff::GffModel* activeModel() override { return hasActiveDocument() ? &model() : nullptr; }
     void refreshActiveDocument() override { if (hasActiveDocument()) refreshAll(); }
+    void setConversationPreviewHandler(neodlg::ui::ConversationPreviewHandler handler) override {
+        const bool wasEnabled=bool(previewHandler_);previewHandler_=std::move(handler);
+        if(previewHandler_&&!wasEnabled)dialogueMenu_->Append(ID_ConversationPreview,"Conversation &Walkthrough...");
+        else if(!previewHandler_&&wasEnabled)dialogueMenu_->Delete(ID_ConversationPreview);
+        for(auto* button:previewButtons_)button->Show(bool(previewHandler_));
+        queueSemanticToolbarLayout();
+    }
+    void selectConversationNode(bool reply,std::size_t index) override {
+        selectSemanticNode({reply?DlgNodeKind::Reply:DlgNodeKind::Entry,index},std::nullopt);
+    }
     void setAppearance(bool dark, double scale) override { darkMode_=dark; fontScale_=scale; applyDarkMode(); }
     bool canClose() override {
         if (browserSaveActive_) return false;
@@ -1982,7 +1993,7 @@ public:
         }
         return result;
     }
-    bool openResource(neoshared::ResourceDocument input) override {
+    bool openResource(neoshared::ResourceDocument input,neoshared::ResourceResolverFactory resources={}) override {
         if (!applyPendingInspector()) return false;
         if (activateResource(input.identity)) return true;
         auto candidate = std::make_unique<GffModel>();
@@ -1997,6 +2008,9 @@ public:
         document.tlkManuallySelected = false;
         document.resolvedGame.reset();
         document.logicalFilename.clear();
+        document.sourcePath = input.sourcePath;
+        document.sourceModule = input.module;
+        document.previewResources = std::move(resources);
         document.resourceIdentity = std::move(input.identity);
         document.sourceDescription = std::move(input.sourceDescription);
         document.protectedInputs = std::move(input.protectedInputs);
@@ -2031,6 +2045,32 @@ public:
     }
 
 private:
+    neodlg::ui::ConversationPreviewHandler previewHandler_;
+    wxMenu* dialogueMenu_{};
+    std::vector<wxButton*> previewButtons_;
+    void previewConversation() {
+        try {
+            if(!applyPendingInspector())return;
+            if(!hasActiveDocument()||!model().gff().loaded())throw std::runtime_error("Open a conversation first.");
+            if(dialogue().dialect()==DlgDialect::JadeEmpire)throw std::runtime_error("Conversation walkthrough supports KotOR and KotOR II.");
+            auto& tab=activeDocument();neodlg::ui::ConversationPreviewRequest request;
+            request.source.identity=tab.resourceIdentity;
+            request.source.fileName=tab.untitledName;
+            request.source.sourcePath=tab.sourcePath;
+            request.source.module=tab.sourceModule;
+            if(!documentFilename(tab).empty()) {
+                request.source.sourcePath=documentFilename(tab);
+                request.source.fileName=neosettings::pathToUtf8(documentFilename(tab).filename());
+            }
+            request.source.type=2029;request.source.bytes=model().gff().SaveBytes();
+            request.source.sourceDescription=tab.sourceDescription;request.source.protectedInputs=tab.protectedInputs;
+            request.resources=tab.previewResources;
+            if(!request.resources&&context_.captureSourceResources)request.resources=context_.captureSourceResources(request.source);
+            request.talkTable=model().tlk().filename();
+            if(tab.selectedNode)request.selectedNode={{tab.selectedNode->kind==DlgNodeKind::Reply,tab.selectedNode->index}};
+            previewHandler_(std::move(request));
+        } catch(const std::exception& error) {wxui::showError(this,error);}
+    }
     void checkOutput(const std::filesystem::path& path, bool exporting = false) const {
         validateHostOutput(path);
         for (const auto& document : documents_) {
@@ -2056,6 +2096,9 @@ private:
         // successful save. Refreshing/selecting/exporting never resets it.
         std::optional<std::string> savedContents;
         std::filesystem::path logicalFilename;
+        std::filesystem::path sourcePath;
+        std::string sourceModule;
+        neoshared::ResourceResolverFactory previewResources;
         std::string resourceIdentity;
         std::string sourceDescription;
         std::vector<std::filesystem::path> protectedInputs;
@@ -2245,7 +2288,7 @@ private:
         edit->Append(ID_FindNext, "Find &Next\tF3");
         edit->Append(ID_GoToIndex, "Go to Node &Index...\tCtrl-G");
 
-        auto* dialogueMenu = new wxMenu;
+        auto* dialogueMenu = new wxMenu;dialogueMenu_=dialogueMenu;
         dialogueMenu->Append(ID_ConversationProperties, "Conversation &Properties...");
         dialogueMenu->Append(ID_Validate, "&Validate Dialogue...");
 
@@ -2333,6 +2376,8 @@ private:
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onFindNext, this, ID_FindNext);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onConversationProperties, this, ID_ConversationProperties);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onValidate, this, ID_Validate);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&){previewConversation();}, ID_ConversationPreview);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&){previewConversation();}, ID_ConversationPreview);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { onImport(false); }, ID_ImportXml);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { onImport(true); }, ID_ImportJson);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { onExport(false); }, ID_ExportXml);
@@ -2581,6 +2626,10 @@ private:
         addButton(ID_GoToIndex, "Go to Index...", wxString{});
         addButton(ID_ExpandAll, "Expand All", wxString{});
         addButton(ID_FoldAll, "Fold All", wxString{});
+        auto* preview=new wxButton(panel,ID_ConversationPreview,"Walkthrough...");
+        preview->SetToolTip("Preview this conversation in NeoToolKit using the current unsaved dialogue.");
+        preview->Show(bool(previewHandler_));previewButtons_.push_back(preview);
+        toolbar->Add(preview,0,wxRIGHT|wxBOTTOM,FromDIP(4));
 
         // Make Find one indivisible wrap item so it remains beside the action
         // buttons whenever space permits, without making it a full-width row.
@@ -4170,6 +4219,7 @@ private:
         activeDocument().tlkManuallySelected = false;
         activeDocument().resolvedGame.reset();
         activeDocument().logicalFilename = path;
+        activeDocument().sourcePath.clear();activeDocument().sourceModule.clear();activeDocument().previewResources={};
         activeDocument().resourceIdentity.clear();
         activeDocument().sourceDescription.clear();
         activeDocument().protectedInputs.clear();
