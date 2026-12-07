@@ -670,6 +670,11 @@ public:
         play_ = new wxButton(this, playId, wxString::FromUTF8("\xE2\x96\xB6"),
                              wxDefaultPosition, FromDIP(wxSize(30, -1)), wxBU_EXACTFIT);
         play_->SetToolTip("Play this audio resref");
+        play_->Disable();
+        play_->Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+            event.Enable(text_->IsEnabled() && text_->IsShown() &&
+                         !text_->GetValue().Strip(wxString::both).empty());
+        });
         auto* row = new wxBoxSizer(wxHORIZONTAL);
         row->Add(text_, 1, wxEXPAND);
         row->Add(play_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(3));
@@ -823,98 +828,63 @@ private:
 class LocalizedTextEditor final : public wxPanel {
 public:
     LocalizedTextEditor(wxWindow* parent, std::function<void()> relayout,
-                        std::function<void(wxWindow*)> styleRow, std::function<void()> changed,
-                        std::function<void()> editText)
+                        std::function<void(wxWindow*)> styleRow, std::function<void()> changed)
         : wxPanel(parent, wxID_ANY), relayout_(std::move(relayout)),
           styleRow_(std::move(styleRow)), changed_(std::move(changed)) {
-        single_ = new ResizableInspectorText(this, "NeoDLG local text", 0, relayout_, 110);
-        multiple_ = new wxPanel(this);
         rowsSizer_ = new wxBoxSizer(wxVERTICAL);
-        add_ = new wxButton(multiple_, wxID_ANY, "+", wxDefaultPosition,
+        add_ = new wxButton(this, wxID_ANY, "+", wxDefaultPosition,
                             wxDefaultSize, wxBU_EXACTFIT);
         add_->SetName("Add dialogue language");
-        add_->SetToolTip("Add another language and text box.");
-        auto* multipleSizer = new wxBoxSizer(wxVERTICAL);
-        multipleSizer->Add(rowsSizer_, 0, wxEXPAND);
-        multipleSizer->Add(add_, 0, wxTOP, FromDIP(4));
-        multiple_->SetSizer(multipleSizer);
+        add_->SetToolTip("Add a language and text box.");
+        auto* heading = new wxBoxSizer(wxHORIZONTAL);
+        heading->Add(new wxStaticText(this, wxID_ANY, "Local Text:"),
+                     0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
+        heading->Add(add_, 0, wxALIGN_CENTER_VERTICAL);
         auto* root = new wxBoxSizer(wxVERTICAL);
-        root->Add(single_, 0, wxEXPAND);
-        root->Add(multiple_, 0, wxEXPAND);
-        auto* localized = new wxButton(this, wxID_ANY, "Edit text...");
-        root->Add(localized, 0, wxTOP, FromDIP(4));
-        localized->Bind(wxEVT_BUTTON, [editText](wxCommandEvent&) { editText(); });
+        root->Add(heading, 0);
+        root->Add(rowsSizer_, 0, wxEXPAND);
         SetSizer(root);
-        multiple_->Hide();
+        refreshChoices();
         add_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            addRow(GffLocalizedSubstring(availableIds_.front(), ""), true);
+            addRow(GffLocalizedSubstring(availableIds_.front(), ""));
             refreshChoices();
+            InvalidateBestSize();
             relayout_();
-            rows_.back().editor->Text()->SetFocus();
+            rows_.back().language->SetFocus();
             changed_();
         });
     }
 
     void SetValue(const std::vector<GffLocalizedSubstring>& value) {
-        stored_ = value;
-        single_->Text()->ChangeValue(defaultText());
         rows_.clear();
         rowsSizer_->Clear(true);
-        for (const auto& substring : stored_) addRow(substring, true);
-        if (stored_.empty()) addRow(GffLocalizedSubstring(0, ""), false);
+        for (const auto& substring : value) addRow(substring);
         refreshChoices();
         InvalidateBestSize();
     }
 
     std::vector<GffLocalizedSubstring> GetValue() const {
-        if (multiLanguage_) {
-            std::vector<GffLocalizedSubstring> result;
-            for (const auto& row : rows_) {
-                const wxString text = row.editor->Text()->GetValue();
-                if (row.present || !text.empty()) {
-                    auto substring = row.value;
-                    if (text != wxui::toWx(neogff::decodeGffText(substring.GetString(), substring.stringid / 2)))
-                        substring.SetString(neogff::encodeGffText(wxui::toStd(text), substring.stringid / 2));
-                    result.push_back(std::move(substring));
-                }
-            }
-            return result;
-        }
-        auto result = stored_;
-        const wxString text = single_->Text()->GetValue();
-        if (text != defaultText()) {
-            const auto found = std::find_if(result.begin(), result.end(),
-                [](const auto& substring) { return substring.stringid == 0; });
-            if (found != result.end()) {
-                found->SetString(neogff::encodeGffText(wxui::toStd(text)));
-            } else if (!text.empty()) {
-                result.emplace_back(0, neogff::encodeGffText(wxui::toStd(text)));
-            }
+        std::vector<GffLocalizedSubstring> result;
+        for (const auto& row : rows_) {
+            auto substring = row.value;
+            const wxString text = row.editor->Text()->GetValue();
+            if (row.stringId / 2 != substring.stringid / 2 ||
+                text != wxui::toWx(neogff::decodeGffText(substring.GetString(), substring.stringid / 2)))
+                substring.SetString(neogff::encodeGffText(wxui::toStd(text), row.stringId / 2));
+            substring.stringid = row.stringId;
+            result.push_back(std::move(substring));
         }
         return result;
     }
 
-    void SetMultiLanguage(bool enabled) {
-        const auto value = GetValue();
-        multiLanguage_ = enabled;
-        SetValue(value);
-        single_->Show(!enabled);
-        multiple_->Show(enabled);
-        relayout_();
-    }
-
     void RefreshMetrics(bool singlePanel) {
         singlePanel_ = singlePanel;
-        single_->SetSinglePanel(singlePanel);
-        single_->RefreshMetrics();
         for (auto& row : rows_) {
             row.editor->SetSinglePanel(singlePanel);
             row.editor->RefreshMetrics();
             row.panel->InvalidateBestSize();
             row.panel->Layout();
         }
-        multiple_->InvalidateBestSize();
-        multiple_->Layout();
         InvalidateBestSize();
         Layout();
     }
@@ -928,18 +898,12 @@ private:
     };
     struct Row {
         GffLocalizedSubstring value;
-        bool present;
+        int stringId;
         wxPanel* panel;
         wxChoice* language;
         ResizableInspectorText* editor;
         std::vector<int> choices;
     };
-
-    wxString defaultText() const {
-        for (const auto& substring : stored_)
-            if (substring.stringid == 0) return wxui::toWx(neogff::decodeGffText(substring.GetString(), substring.stringid / 2));
-        return {};
-    }
 
     static wxString languageLabel(int stringId) {
         wxString name = wxString::Format("Language %d", stringId / 2);
@@ -954,25 +918,25 @@ private:
             for (const auto& language : languages_) {
                 const int id = language.id * 2 + gender;
                 if (std::none_of(rows_.begin(), rows_.end(),
-                    [id](const auto& row) { return row.value.stringid == id; }))
+                    [id](const auto& row) { return row.stringId == id; }))
                     availableIds_.push_back(id);
             }
         }
         for (auto& row : rows_) {
             row.choices = availableIds_;
-            row.choices.push_back(row.value.stringid);
+            row.choices.push_back(row.stringId);
             std::sort(row.choices.begin(), row.choices.end());
             row.language->Clear();
             for (const int id : row.choices) {
                 const int index = row.language->Append(languageLabel(id));
-                if (id == row.value.stringid) row.language->SetSelection(index);
+                if (id == row.stringId) row.language->SetSelection(index);
             }
         }
         add_->Enable(!availableIds_.empty());
     }
 
-    void addRow(const GffLocalizedSubstring& value, bool present) {
-        auto* panel = new wxPanel(multiple_);
+    void addRow(const GffLocalizedSubstring& value) {
+        auto* panel = new wxPanel(this);
         auto* language = new wxChoice(panel, wxID_ANY);
         language->SetName("Dialogue language");
         auto* remove = new wxButton(panel, wxID_ANY, "-", wxDefaultPosition,
@@ -989,14 +953,14 @@ private:
         root->Add(heading, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
         root->Add(editor, 0, wxEXPAND);
         panel->SetSizer(root);
-        rowsSizer_->Add(panel, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
-        rows_.push_back({value, present, panel, language, editor, {}});
+        rowsSizer_->Add(panel, 0, wxEXPAND | wxTOP, FromDIP(4));
+        rows_.push_back({value, value.stringid, panel, language, editor, {}});
         language->Bind(wxEVT_CHOICE, [this, language](wxCommandEvent&) {
             auto& row = *std::find_if(rows_.begin(), rows_.end(),
                 [language](const auto& item) { return item.language == language; });
-            row.value.stringid = row.choices[language->GetSelection()];
-            row.present = true;
+            row.stringId = row.choices[language->GetSelection()];
             refreshChoices();
+            changed_();
         });
         remove->Bind(wxEVT_BUTTON, [this, panel](wxCommandEvent&) {
             const auto row = std::find_if(rows_.begin(), rows_.end(),
@@ -1006,6 +970,7 @@ private:
             rowsSizer_->Detach(panel);
             panel->Destroy();
             refreshChoices();
+            InvalidateBestSize();
             relayout_();
         });
         styleRow_(panel);
@@ -1014,14 +979,10 @@ private:
     std::function<void()> relayout_;
     std::function<void(wxWindow*)> styleRow_;
     std::function<void()> changed_;
-    ResizableInspectorText* single_;
-    wxPanel* multiple_;
     wxBoxSizer* rowsSizer_;
     wxButton* add_;
     std::vector<Row> rows_;
     std::vector<int> availableIds_;
-    std::vector<GffLocalizedSubstring> stored_;
-    bool multiLanguage_ = false;
     bool singlePanel_ = false;
 };
 
@@ -1901,7 +1862,7 @@ enum : int {
     ID_ViewConversation,
     ID_ViewSinglePanel,
     ID_ViewRaw,
-    ID_MultiLanguageSupport,
+    ID_EditLocalizedText,
     ID_DarkMode,
     ID_FontIncrease,
     ID_FontDecrease,
@@ -1940,7 +1901,6 @@ public:
     NeoDLGPanelImpl(wxWindow* parent, neomodules::Context context)
         : DLGEditorPanel(parent, std::move(context)),
           settings_(kAppName) {
-        multiLanguage_ = settings_.readBool("Editor/MultiLanguageSupport");
         buildMenus();
         buildWindow();
         createModuleStatusBar(2);
@@ -2290,6 +2250,7 @@ private:
 
         auto* dialogueMenu = new wxMenu;dialogueMenu_=dialogueMenu;
         dialogueMenu->Append(ID_ConversationProperties, "Conversation &Properties...");
+        dialogueMenu->Append(ID_EditLocalizedText, "Edit Localized Text and Tokens...");
         dialogueMenu->Append(ID_Validate, "&Validate Dialogue...");
 
         auto* importMenu = new wxMenu;
@@ -2319,9 +2280,6 @@ private:
         view->Append(ID_FontReset, "Reset Text Size\tCtrl+0");
         }
 
-        auto* options = new wxMenu;
-        options->AppendCheckItem(ID_MultiLanguageSupport, "Multi-Language Support")->Check(multiLanguage_);
-
         auto* help = new wxMenu;
         help->Append(ID_ModuleAbout, "&About NeoDLG");
 
@@ -2332,7 +2290,6 @@ private:
         bar->Append(importMenu, "&Import");
         bar->Append(exportMenu, "E&xport");
         bar->Append(view, "&View");
-        bar->Append(options, "&Options");
         if (!context_.embedded) bar->Append(help, "&Help"); else delete help;
         setModuleMenus(bar);
 
@@ -2387,11 +2344,11 @@ private:
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { setWorkspaceView(WorkspaceView::SinglePanel); }, ID_ViewSinglePanel);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { setWorkspaceView(WorkspaceView::Raw); }, ID_ViewRaw);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onToggleDarkMode, this, ID_DarkMode);
-        Bind(wxEVT_MENU, [this](wxCommandEvent& event) {
-            multiLanguage_ = event.IsChecked();
-            nodeLocalText_->SetMultiLanguage(multiLanguage_);
-            settings_.writeBool("Editor/MultiLanguageSupport", multiLanguage_);
-        }, ID_MultiLanguageSupport);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&) { editLocalizedNode(); }, ID_EditLocalizedText);
+        Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+            event.Enable(hasActiveDocument() && activeDocument().selectedNode &&
+                         dialogue().dialect() == DlgDialect::Kotor);
+        }, ID_EditLocalizedText);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onIncreaseFontScale, this, ID_FontIncrease);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onDecreaseFontScale, this, ID_FontDecrease);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onResetFontScale, this, ID_FontReset);
@@ -3083,15 +3040,17 @@ private:
                     band(root, {{nodeSpeakerLabel_, nodeSpeaker_}, {nodeListenerLabel_, nodeListener_},
                                 {nodeStrRefLabel_, nodeStrRef_}, {nodeVoLabel_, nodeVo_},
                                 {nodeStringTypeLabel_, nodeStringType_}, {nullptr, nodeJadeSkippable_}});
-                    rows(form, {{nodeLocalTextLabel_, nodeLocalText_}, {nodeResolvedTextLabel_, nodeResolvedText_},
-                                {nodeCommentLabel_, nodeComment_}});
                 } else {
                     rows(form, {{nodeSpeakerLabel_, nodeSpeaker_}, {nodeListenerLabel_, nodeListener_},
-                                {nodeStrRefLabel_, nodeStrRef_}, {nodeStringTypeLabel_, nodeStringType_},
-                                {nodeLocalTextLabel_, nodeLocalText_}, {nodeResolvedTextLabel_, nodeResolvedText_},
-                                {nodeVoLabel_, nodeVo_}, {nodeJadeSkippablePlaceholder_, nodeJadeSkippable_},
-                                {nodeCommentLabel_, nodeComment_}});
+                                {nodeStrRefLabel_, nodeStrRef_}, {nodeStringTypeLabel_, nodeStringType_}});
                 }
+                addForm(root, form);
+                root->Add(nodeLocalText_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
+                form = newForm();
+                rows(form, {{nodeResolvedTextLabel_, nodeResolvedText_}});
+                if (!singlePanel)
+                    rows(form, {{nodeVoLabel_, nodeVo_}, {nodeJadeSkippablePlaceholder_, nodeJadeSkippable_}});
+                rows(form, {{nodeCommentLabel_, nodeComment_}});
                 root->Add(form, singlePanel ? 0 : 1,
                           wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
                 apply(root, page, ID_CommitTlk);
@@ -3213,9 +3172,7 @@ private:
                 for (auto* button : {animationAddButton_, animationEditButton_, animationDeleteButton_})
                     actions->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(3));
                 root->Add(actions, 0, wxEXPAND | wxALL, pad);
-                // The list is sized to its columns and at most three rows, not
-                // the section width or the old fixed 220-DIP empty canvas.
-                root->Add(animationList_, 0, wxLEFT | wxRIGHT | wxBOTTOM, pad);
+                root->Add(animationList_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
             } else {
                 root->Add(animationList_, 1, wxEXPAND | wxALL, pad);
                 auto* buttons = new wxBoxSizer(wxHORIZONTAL);
@@ -3440,8 +3397,7 @@ private:
 
         nodeStrRef_ = addTextField(page, form, "Text StrRef:", 0, wxDefaultSize, &nodeStrRefLabel_);
         nodeStringType_ = addTextField(page, form, "Jade string type:", 0, wxDefaultSize, &nodeStringTypeLabel_);
-        nodeLocalTextLabel_ = new wxStaticText(page, wxID_ANY, "Local text:");
-        form->Add(nodeLocalTextLabel_, 0, wxALIGN_TOP | wxRIGHT | wxTOP, FromDIP(3));
+        root->Add(form, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(3));
         nodeLocalText_ = new LocalizedTextEditor(page,
             [this]() { queueInspectorLayoutRefresh(); },
             [this](wxWindow* row) {
@@ -3449,9 +3405,10 @@ private:
                 neoview::applyFontScale(row, fontScale_);
                 bindInspectorWheelForwarding(row);
                 bindInspectorEdits(row, 1);
-            }, [this]() { markInspectorEdited(1); }, [this]() { editLocalizedNode(); });
-        nodeLocalText_->SetMultiLanguage(multiLanguage_);
-        form->Add(nodeLocalText_, 0, wxEXPAND);
+            }, [this]() { markInspectorEdited(1); });
+        root->Add(nodeLocalText_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(3));
+        form = new wxFlexGridSizer(2, FromDIP(3), FromDIP(6));
+        form->AddGrowableCol(1, 1);
         nodeResolvedText_ = addResizableInspectorText(page, form, "Resolved TLK text:",
             "NeoDLG resolved TLK text", &nodeResolvedTextLabel_, 0, 110);
         nodeResolvedText_->SetToolTip("Edit this text, then Commit TLK Line to save it to the loaded talk table.");
@@ -4932,13 +4889,17 @@ private:
 
     void playAudio(wxTextCtrl* field) {
         try {
-            const auto resref = wxui::toStd(field->GetValue());
+            const auto resref = wxui::toStd(field->GetValue().Strip(wxString::both));
 #if defined(__EMSCRIPTEN__)
-            audioPreview_.play(context_.resolveResource(resref, 4u).value());
+            const auto resource = context_.resolveResource ? context_.resolveResource(resref, 4u) : std::nullopt;
+            if (!resource) throw std::runtime_error("Audio resource '" + resref + "' was not found.");
+            audioPreview_.play(*resource);
 #else
-            const auto installation = neogames::resolver().resolveContext(
-                documentFilename(activeDocument()), dialogueGameContext()).installation.value();
-            audioPreview_.play(installation.installPath, resref);
+            const auto resolution = neogames::resolver().resolveContext(
+                documentFilename(activeDocument()), dialogueGameContext());
+            if (!resolution.installation)
+                throw std::runtime_error("Select this dialogue's game installation to preview audio. " + resolution.diagnostic);
+            audioPreview_.play(resolution.installation->installPath, resref);
 #endif
             setModuleStatusText("Playing " + resref, 1);
         } catch (const std::exception& ex) { wxui::showError(this, ex); }
@@ -6542,8 +6503,8 @@ private:
         participant = jadeReply ? 0 : std::min(participant, textWidth("abcdefghijklmnopqrstuvwx"));
         if (!jade) emotion = 0;
         const int available = std::max(1, singleInspector_->GetClientSize().x - FromDIP(36));
-        const int verticalBar = count > 3 ? std::max(FromDIP(12),
-            wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, animationList_)) : 0;
+        const int verticalBar = std::max(FromDIP(12),
+            wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, animationList_));
         const wxSize border = animationList_->GetWindowBorderSize();
         const int chrome = std::max(FromDIP(4), border.x) + verticalBar;
         // Give the participant only its needed width, reducing it first when
@@ -6568,11 +6529,14 @@ private:
         }
         const int horizontalBar = contentWidth + chrome > width ? std::max(FromDIP(12),
             wxSystemSettings::GetMetric(wxSYS_HSCROLL_Y, animationList_)) : 0;
-        const int height = headerHeight + static_cast<int>(std::min<std::size_t>(count, 3)) * rowHeight +
+        // Keep room for a header and three complete rows. Native header and
+        // scrollbar metrics can settle after reparenting or a DPI/font change;
+        // an exact one-row maximum clips the list during those transitions.
+        const int height = headerHeight + 3 * rowHeight +
             std::max(FromDIP(4), border.y) + horizontalBar;
-        const wxSize size(width, height);
+        const wxSize size(FromDIP(160), height);
         if (animationList_->GetMinSize() != size) animationList_->SetMinSize(size);
-        if (animationList_->GetMaxSize() != size) animationList_->SetMaxSize(size);
+        animationList_->SetMaxSize(wxDefaultSize);
         animationList_->InvalidateBestSize();
     }
 
@@ -6799,7 +6763,8 @@ private:
         const auto ref = *activeDocument().selectedNode;
         const bool jade = document.dialect() == DlgDialect::JadeEmpire;
         // No synthetic K1/K2 restriction is applied to Jade's own schema.
-        const bool k2 = !jade && inspectorFlavor_ == DlgFlavor::Kotor2;
+        const bool k2 = !jade && (inspectorFlavor_ == DlgFlavor::Kotor2 ||
+                                  effectiveDialogueFlavor(document) == DlgFlavor::Kotor2);
         present(document.node(ref), "PostProcNode", nodePostProcLabel_, nodePostProc_);
         present(document.node(ref), "RecordVO", nodeRecordVoLabel_, nodeRecordVo_);
         present(document.node(ref), "RecordNoVOOverride", nodeRecordNoVoOverrideLabel_, nodeRecordNoVoOverride_);
@@ -6818,8 +6783,8 @@ private:
             actionParamFields_->SetVisibleColumns(first, second);
             windows({actionParamHeading_, actionParamFields_}, first || second);
             pair(nodeQuestEntryLabel_, nodeQuestEntry_, true);
-            // Keep the optional/legacy sound slot accessible without a toggle.
-            pair(nodeSoundLabel_, nodeSound_, true);
+            // K2 reads VO_ResRef, but does not read the K1 Sound field.
+            pair(nodeSoundLabel_, nodeSound_, !k2);
             pair(nodeEmotionLabel_, nodeEmotion_, k2 || hasText(nodeEmotion_));
             pair(nodeFacialAnimLabel_, nodeFacialAnim_, k2 || hasText(nodeFacialAnim_));
             pair(nodeAlienRaceLabel_, nodeAlienRace_, k2 || hasText(nodeAlienRace_));
@@ -6929,7 +6894,7 @@ private:
         showPair(nodeListenerLabel_, nodeListener_, !jade || jadeEntry);
         showPair(nodeStrRefLabel_, nodeStrRef_, true);
         showPair(nodeStringTypeLabel_, nodeStringType_, jade);
-        showPair(nodeLocalTextLabel_, nodeLocalText_, !jade);
+        nodeLocalText_->Show(!jade);
         showPair(nodeResolvedTextLabel_, nodeResolvedText_, true);
         showPair(nodeVoLabel_, nodeVo_, !jade || jadeEntry);
         showPair(nodeJadeSkippablePlaceholder_, nodeJadeSkippable_, jadeEntry);
@@ -6962,7 +6927,7 @@ private:
 
         // KotOR presentation controls are not part of Jade's DLG runtime schema.
         showWindows({jadePresentationNote_}, jade);
-        showPair(nodeSoundLabel_, nodeSound_, !jade);
+        showPair(nodeSoundLabel_, nodeSound_, flavor == DlgFlavor::Kotor);
         showPair(nodeDelayLabel_, nodeDelay_, !jade);
         showPair(nodeWaitFlagsLabel_, nodeWaitFlags_, !jade);
         showPair(nodeCameraAngleLabel_, nodeCameraAngle_, !jade);
@@ -7089,7 +7054,6 @@ private:
 
 
     neosettings::AppSettings settings_;
-    bool multiLanguage_ = false;
     std::vector<DocumentTab> documents_;
     std::size_t activeDocumentIndex_ = neotabs::npos;
     bool tabSwitchInProgress_ = false;
@@ -7158,7 +7122,6 @@ private:
     wxStaticText* nodeListenerLabel_ = nullptr;
     wxStaticText* nodeStrRefLabel_ = nullptr;
     wxStaticText* nodeStringTypeLabel_ = nullptr;
-    wxStaticText* nodeLocalTextLabel_ = nullptr;
     wxStaticText* nodeResolvedTextLabel_ = nullptr;
     wxStaticText* nodeVoLabel_ = nullptr;
     wxStaticText* nodeJadeSkippablePlaceholder_ = nullptr;

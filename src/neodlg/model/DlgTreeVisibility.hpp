@@ -139,7 +139,7 @@ private:
         if (label == "CameraID") return optional_ || text(node, "CameraAngle") == "6";
         if (label == "CamFieldOfView") return optional_ || text(node, "CamFieldOfView") != "-1";
         if (label == "QuestEntry") return optional_ || !text(node, "Quest").empty() || !text(node, label).empty();
-        if (label == "Sound" && flavor_ == DlgFlavor::Kotor2) return optional_ || !text(node, label).empty();
+        if (label == "Sound" && flavor_ == DlgFlavor::Kotor2) return false;
         // Presence of any K2 marker anywhere was considered in flavor_. Do not
         // infer Entry-only status for the common action/quest/camera/fade fields.
         if (isK2NodeInspectorField(label))

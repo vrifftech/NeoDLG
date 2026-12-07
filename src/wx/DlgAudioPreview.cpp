@@ -4,6 +4,7 @@
 #include <neoshared/game/Installation.hpp>
 
 #include <algorithm>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -36,6 +37,9 @@ DlgAudioPreview::AudioIndex::AudioIndex(const std::filesystem::path& root) {
 
 std::shared_ptr<const neoshared::audio::PcmData>
 DlgAudioPreview::AudioIndex::decode(const std::string& resref) const {
+    const auto found = sources.find(audioName(neoshared::pathFromUtf8(resref)));
+    if (found == sources.end())
+        throw std::runtime_error("Audio resource '" + resref + "' was not found in the selected game installation.");
     return std::visit([this](const auto& source) {
         using Source = std::decay_t<decltype(source)>;
         if constexpr (std::is_same_v<Source, std::filesystem::path>) {
@@ -44,7 +48,7 @@ DlgAudioPreview::AudioIndex::decode(const std::string& resref) const {
             return neoshared::audio::decodeBytes(neoshared::bif::readResourceDocument(
                 key, loose, {neoshared::bif::ResourceSource::KeyBif, source}).bytes);
         }
-    }, sources.at(audioName(neoshared::pathFromUtf8(resref))));
+    }, found->second);
 }
 
 void DlgAudioPreview::play(const std::filesystem::path& root, const std::string& resref) {
