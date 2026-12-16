@@ -1842,6 +1842,9 @@ enum : int {
     ID_DuplicateNode,
     ID_CopyNode,
     ID_PasteNode,
+    ID_PasteLink,
+    ID_Bookmark,
+    ID_Bookmarks,
     ID_Find,
     ID_GoToIndex,
     ID_ExpandAll,
@@ -2046,9 +2049,15 @@ private:
         neoshared::checkGffOutputType(path, ".dlg");
     }
 
+    // Physical indices change on deletion. These editor-only identities also
+    // distinguish a newly appended node from an undone node at the same index.
+    using NodeIds = std::map<DlgNodeKind, std::vector<std::size_t>>;
     struct UndoSnapshot {
         std::string description;
         std::string xml;
+        NodeIds ids;
+        std::optional<DlgNodeRef> node;
+        std::optional<DlgLinkRef> link;
     };
 
     struct DocumentTab {
@@ -2085,6 +2094,8 @@ private:
         std::string lastSearchTerm;
         std::vector<DlgNodeRef> searchResults;
         std::size_t searchIndex = 0;
+        NodeIds ids;
+        std::set<std::size_t> bookmarks;
         std::vector<UndoSnapshot> undo;
         std::vector<UndoSnapshot> redo;
     };
@@ -2238,6 +2249,7 @@ private:
         edit->Append(ID_DuplicateNode, "&Duplicate Node");
         edit->Append(ID_CopyNode, "Copy &Node\tCtrl-Shift-C");
         edit->Append(ID_PasteNode, "Paste as Ne&w Node\tCtrl-Shift-V");
+        edit->Append(ID_PasteLink, "Paste as Link\tCtrl-Alt-V");
         edit->AppendSeparator();
         edit->Append(ID_RemoveLink, "Remove This &Link");
         edit->Append(ID_DeleteNode, "Delete Node &Everywhere");
@@ -2248,6 +2260,8 @@ private:
         edit->Append(ID_Find, "&Find...\tCtrl-F");
         edit->Append(ID_FindNext, "Find &Next\tF3");
         edit->Append(ID_GoToIndex, "Go to Node &Index...\tCtrl-G");
+        edit->Append(ID_Bookmark, "Toggle Bookmark\tCtrl-B");
+        edit->Append(ID_Bookmarks, "Bookmarks...\tCtrl-Shift-B");
 
         auto* dialogueMenu = new wxMenu;dialogueMenu_=dialogueMenu;
         dialogueMenu->Append(ID_ConversationProperties, "Conversation &Properties...");
@@ -2328,6 +2342,15 @@ private:
         Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
             event.Enable(canPasteNode());
         }, ID_PasteNode);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&) { toggleBookmark(); }, ID_Bookmark);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&) { showBookmarks(); }, ID_Bookmarks);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&) { pasteLink(); }, ID_PasteLink);
+        Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) {
+            e.Enable(hasActiveDocument() && activeDocument().selectedNode && dialogue().semanticallyEditable());
+        }, ID_Bookmark);
+        Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) {
+            e.Enable(copiedLinkTarget().has_value());
+        }, ID_PasteLink);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onRemoveLink, this, ID_RemoveLink);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onDeleteNode, this, ID_DeleteNode);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onDeleteUnreachable, this, ID_DeleteUnreachable);
@@ -2480,6 +2503,16 @@ private:
         conversationTree_ = new wxTreeCtrl(splitter, ID_ConversationTree, wxDefaultPosition, wxDefaultSize,
                                             wxTR_HAS_BUTTONS | wxTR_LINES_AT_ROOT | wxTR_SINGLE);
         conversationTree_->SetName("NeoDLG conversation tree");
+        conversationTree_->Bind(wxEVT_TREE_BEGIN_DRAG, [this](wxTreeEvent& event) {
+            draggedNode_.reset();
+            auto* data = static_cast<ConversationTreeData*>(conversationTree_->GetItemData(event.GetItem()));
+            if (!data || !data->node || !applyPendingInspector()) return;
+            draggedNode_ = data->node;
+            draggedLink_ = data->link;
+            draggedId_ = nodeId(*draggedNode_);
+            event.Allow();
+        });
+        conversationTree_->Bind(wxEVT_TREE_END_DRAG, &NeoDLGPanelImpl::onDropNode, this);
         conversationTree_->Bind(wxEVT_MOUSEWHEEL, [this](wxMouseEvent& event) {
             cancelConversationViewportRestore(); event.Skip();
         });
@@ -3970,6 +4003,8 @@ private:
     void resetDocumentFindState() {
         if (!hasActiveDocument()) return;
         auto& tab = activeDocument();
+        tab.ids.clear();
+        tab.bookmarks.clear();
         tab.findTerm.clear();
         tab.lastSearchTerm.clear();
         tab.searchResults.clear();
@@ -4537,6 +4572,7 @@ private:
         captureRenderedTreeStates();
         const auto selectedNode = activeDocument().selectedNode;
         const auto selectedLink = activeDocument().selectedLink;
+        auto ids = activeDocument().ids;
         std::string snapshot;
         try {
             if (!model().gff().isGff4()) snapshot = model().toXml();
@@ -4551,12 +4587,13 @@ private:
                         // action can still recover from the on-disk file.
                     }
                 }
+                activeDocument().ids = std::move(ids);
                 activeDocument().selectedNode = selectedNode;
                 activeDocument().selectedLink = selectedLink;
                 throw;
             }
             if (!snapshot.empty()) {
-                activeDocument().undo.push_back({description, std::move(snapshot)});
+                activeDocument().undo.push_back({description, std::move(snapshot), std::move(ids), selectedNode, selectedLink});
                 if (activeDocument().undo.size() > kUndoLimit) activeDocument().undo.erase(activeDocument().undo.begin());
                 activeDocument().redo.clear();
             }
@@ -4569,29 +4606,27 @@ private:
         }
     }
 
-    void onUndo(wxCommandEvent&) {
-        if (!applyPendingInspector()) return;
-        if (!hasActiveDocument() || activeDocument().undo.empty()) return;
+    void restoreEdit(bool redo) {
+        if (!hasActiveDocument() || !applyPendingInspector()) return;
+        auto& tab = activeDocument();
+        auto& from = redo ? tab.redo : tab.undo;
+        auto& to = redo ? tab.undo : tab.redo;
+        if (from.empty()) return;
         try {
-            UndoSnapshot snapshot = std::move(activeDocument().undo.back());
-            activeDocument().undo.pop_back();
-            activeDocument().redo.push_back({snapshot.description, model().toXml()});
-            model().importXml(snapshot.xml);
+            auto& saved = from.back();
+            UndoSnapshot current{saved.description, model().toXml(), tab.ids, tab.selectedNode, tab.selectedLink};
+            model().importXml(saved.xml);
+            tab.ids = std::move(saved.ids);
+            tab.selectedNode = saved.node;
+            tab.selectedLink = saved.link;
+            from.pop_back();
+            to.push_back(std::move(current));
             refreshAll();
         } catch (const std::exception& ex) { wxui::showError(this, ex); }
     }
 
-    void onRedo(wxCommandEvent&) {
-        if (!applyPendingInspector()) return;
-        if (!hasActiveDocument() || activeDocument().redo.empty()) return;
-        try {
-            UndoSnapshot snapshot = std::move(activeDocument().redo.back());
-            activeDocument().redo.pop_back();
-            activeDocument().undo.push_back({snapshot.description, model().toXml()});
-            model().importXml(snapshot.xml);
-            refreshAll();
-        } catch (const std::exception& ex) { wxui::showError(this, ex); }
-    }
+    void onUndo(wxCommandEvent&) { restoreEdit(false); }
+    void onRedo(wxCommandEvent&) { restoreEdit(true); }
 
     void onAddStartingEntry(wxCommandEvent&) {
         if (!dialogue().semanticallyEditable()) return;
@@ -4687,6 +4722,83 @@ private:
         });
     }
 
+    void ensureNodeIds() {
+        if (!dialogue().semanticallyEditable()) return;
+        for (auto kind : {DlgNodeKind::Entry, DlgNodeKind::Reply}) {
+            auto& ids = activeDocument().ids[kind];
+            const auto count = dialogue().nodeCount(kind);
+            while (ids.size() < count) ids.push_back(nextNodeId_++);
+        }
+    }
+
+    std::size_t nodeId(DlgNodeRef ref) const {
+        return activeDocument().ids.at(ref.kind).at(ref.index);
+    }
+
+    bool bookmarked(DlgNodeRef ref) const {
+        return activeDocument().bookmarks.count(nodeId(ref)) != 0;
+    }
+
+    void toggleBookmark() {
+        if (!hasActiveDocument() || !activeDocument().selectedNode || !applyPendingInspector()) return;
+        const auto ref = *activeDocument().selectedNode;
+        auto& marks = activeDocument().bookmarks;
+        if (!marks.erase(nodeId(ref))) marks.insert(nodeId(ref));
+        showSemanticWorkspace();
+        for (const auto& row : conversationTreeItemsByKey_) {
+            auto* data = static_cast<ConversationTreeData*>(conversationTree_->GetItemData(row.second));
+            if (data && data->node == ref) conversationTree_->SetItemBold(row.second, bookmarked(ref));
+        }
+        setModuleStatusText(bookmarked(ref) ? "Bookmarked in this tab." : "Bookmark removed.");
+    }
+
+    void showBookmarks() {
+        if (!hasActiveDocument() || !applyPendingInspector() || !dialogue().semanticallyEditable()) return;
+        wxArrayString labels;
+        std::vector<DlgNodeRef> refs;
+        for (const auto& [kind, ids] : activeDocument().ids) {
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                const DlgNodeRef ref{kind, i};
+                if (!bookmarked(ref)) continue;
+                refs.push_back(ref);
+                labels.Add(wxui::toWx(dialogue().nodeLabel(ref)));
+            }
+        }
+        if (refs.empty()) {
+            wxui::showMessage(this, "Bookmarks", "Select a node and press Ctrl+B to bookmark it for this tab.");
+            return;
+        }
+        wxSingleChoiceDialog picker(this, "Jump to a bookmarked node in this tab", "Bookmarks", labels);
+        wxui::applyTheme(&picker, darkMode_);
+        if (picker.ShowModal() != wxID_OK) return;
+        showSemanticWorkspace();
+        selectSemanticNode(refs.at(picker.GetSelection()), std::nullopt);
+    }
+
+    std::optional<DlgNodeRef> copiedLinkTarget() const {
+        if (!nodeClipboard_ || !hasActiveDocument() || !dialogue().semanticallyEditable()) return {};
+        const auto& tab = activeDocument();
+        const auto kind = nodeClipboard_->kind;
+        if (!tab.selectedNode && (tab.selectedLink || kind != DlgNodeKind::Entry)) return {};
+        if (tab.selectedNode && tab.selectedNode->kind == kind && !tab.selectedLink) return {};
+        const auto group = tab.ids.find(kind);
+        if (group == tab.ids.end()) return {};
+        const auto& ids = group->second;
+        const auto found = std::find(ids.begin(), ids.end(), copiedId_);
+        if (found == ids.end()) return {};
+        return DlgNodeRef{kind, static_cast<std::size_t>(found - ids.begin())};
+    }
+
+    void pasteLink() {
+        const auto target = copiedLinkTarget();
+        if (!target) return;
+        mutate("Paste as link", [&]() {
+            auto& tab = activeDocument();
+            tab.selectedLink = insertLink(*target, tab.selectedNode, tab.selectedLink);
+            tab.selectedNode = target;
+        });
+    }
+
     bool canPasteNode() const {
         if (!hasActiveDocument() || !dialogue().semanticallyEditable() ||
             !nodeClipboard_ || !nodeClipboard_->contents ||
@@ -4697,10 +4809,11 @@ private:
 
     void onCopyNode(wxCommandEvent&) {
         if (!hasActiveDocument() || !activeDocument().selectedNode ||
-            !dialogue().semanticallyEditable()) return;
+            !dialogue().semanticallyEditable() || !applyPendingInspector()) return;
         try {
             nodeClipboard_ = dialogue().copyNode(*activeDocument().selectedNode);
-            setModuleStatusText("Node copied. Paste as New creates independent fields and animations, without outgoing links.");
+            copiedId_ = nodeId(*activeDocument().selectedNode);
+            setModuleStatusText("Paste as Link shares this node in this dialogue. Paste as New copies it without outgoing links.");
         } catch (const std::exception& ex) { wxui::showError(this, ex); }
     }
 
@@ -4711,29 +4824,27 @@ private:
         mutate("Paste dialogue node as new", [this, selectedNode, selectedLink]() {
             DlgDocument document = dialogue();
             const DlgNodeRef copy = document.pasteNode(*nodeClipboard_);
-            std::optional<DlgLinkRef> added;
-            if (!selectedNode) {
-                added = document.linkExistingStartingEntry(copy);
-            } else if (selectedNode->kind != copy.kind) {
-                added = document.linkExistingChild(*selectedNode, copy);
-            } else if (selectedLink) {
-                if (selectedLink->owner == DlgLinkOwner::StartingList) {
-                    added = document.linkExistingStartingEntry(copy);
-                } else {
-                    const DlgNodeRef parent{
-                        selectedLink->owner == DlgLinkOwner::Entry ? DlgNodeKind::Entry : DlgNodeKind::Reply,
-                        selectedLink->ownerIndex};
-                    added = document.linkExistingChild(parent, copy);
-                }
-                while (added->position > selectedLink->position + 1) {
-                    document.moveLink(*added, -1);
-                    --added->position;
-                }
-            }
-            // With an unlinked same-kind selection, the copy is also unlinked.
+            activeDocument().selectedLink = insertLink(copy, selectedNode, selectedLink);
             activeDocument().selectedNode = copy;
-            activeDocument().selectedLink = added;
         });
+    }
+
+    // Opposite kinds append a child. Matching kinds insert a sibling.
+    std::optional<DlgLinkRef> insertLink(DlgNodeRef node, std::optional<DlgNodeRef> target,
+                                         std::optional<DlgLinkRef> occurrence, bool before = false) {
+        auto doc = dialogue();
+        if (!target) return doc.linkExistingStartingEntry(node);
+        if (target->kind != node.kind) return doc.linkExistingChild(*target, node);
+        if (!occurrence) return {}; // An unreachable root has no sibling list.
+        const auto anchor = *occurrence;
+        auto added = anchor.owner == DlgLinkOwner::StartingList
+            ? doc.linkExistingStartingEntry(node)
+            : doc.linkExistingChild({anchor.owner == DlgLinkOwner::Entry ? DlgNodeKind::Entry : DlgNodeKind::Reply,
+                                     anchor.ownerIndex}, node);
+        const auto position = anchor.position + (before ? 0 : 1);
+        doc.moveLink(added, -static_cast<int>(added.position - position));
+        added.position = position;
+        return added;
     }
 
     void onDuplicateNode(wxCommandEvent&) {
@@ -4819,6 +4930,12 @@ private:
     void deleteNodes(const std::vector<DlgNodeRef>& nodes, const std::string& description) {
         mutate(description, [&]() {
             dialogue().deleteNodes(nodes);
+            auto& ids = activeDocument().ids;
+            for (auto node : nodes) ids.at(node.kind).at(node.index) = 0;
+            for (auto& entry : ids) {
+                auto& list = entry.second;
+                list.erase(std::remove(list.begin(), list.end(), 0), list.end());
+            }
             activeDocument().selectedNode.reset();
             activeDocument().selectedLink.reset();
         });
@@ -5397,6 +5514,7 @@ private:
         mutate(json ? "Import JSON" : "Import XML", [this, chosen, json]() {
             const std::string source = readTextFile(chosen);
             model().importXml(json ? gffJsonToXml(source) : source);
+            activeDocument().ids.clear();
             activeDocument().selectedNode.reset();
             activeDocument().selectedLink.reset();
         });
@@ -5684,6 +5802,7 @@ private:
 
     void refreshAll() {
         if (!hasActiveDocument()) return;
+        if (activeDocument().workspaceView == WorkspaceView::Raw) ensureNodeIds();
 
         if (activeDocument().workspaceView == WorkspaceView::Raw) refreshRawTree();
         else refreshConversationTree();
@@ -5829,6 +5948,7 @@ private:
 
     void refreshConversationTree(bool capture = true) {
         if (!conversationTree_ || !hasActiveDocument()) return;
+        ensureNodeIds();
         const bool sameDocument = conversationTreeRenderedDocumentPage_ == activeDocument().tabPage;
         if (capture && sameDocument) captureRenderedConversationTreeState();
         const auto topology = dialogue().topologySignature();
@@ -5985,6 +6105,8 @@ private:
 
     void styleTreeNode(const wxTreeItemId& item, DlgNodeRef node, bool unreachable) {
         if (!item.IsOk()) return;
+        const bool mark = bookmarked(node);
+        if (conversationTree_->IsBold(item) != mark) conversationTree_->SetItemBold(item, mark);
         if (unreachable) {
             conversationTree_->SetItemTextColour(
                 item, darkMode_ ? wxColour(225, 150, 240) : wxColour(120, 40, 135));
@@ -5997,6 +6119,68 @@ private:
             conversationTree_->SetItemTextColour(
                 item, darkMode_ ? wxColour(145, 185, 255) : wxColour(35, 70, 175));
         }
+    }
+
+    void onDropNode(wxTreeEvent& event) {
+        const auto source = std::exchange(draggedNode_, std::nullopt);
+        const auto link = draggedLink_;
+        if (!source || !event.GetItem().IsOk() || !hasActiveDocument() ||
+            !dialogue().node(*source) || nodeId(*source) != draggedId_) return;
+        const auto* data = static_cast<ConversationTreeData*>(conversationTree_->GetItemData(event.GetItem()));
+        if (!data || (!data->node && data->key != "conversation/starts")) return;
+        const auto target = data->node;
+        const auto anchor = data->link;
+        const bool sibling = target && source->kind == target->kind;
+        if (target == source && anchor == link) return;
+        if ((!target && source->kind != DlgNodeKind::Entry) || (sibling && !anchor)) {
+            setModuleStatusText("Drop on a parent of the opposite kind or on a linked sibling. Starts must be entries.");
+            return;
+        }
+        const bool start = !target || (sibling && anchor->owner == DlgLinkOwner::StartingList);
+        const bool movable = link && (link->owner == DlgLinkOwner::StartingList) == start;
+        enum { MoveBefore = 1, MoveAfter, Copy, Link };
+        wxMenu menu;
+        if (movable) {
+            if (sibling) menu.Append(MoveBefore, "Move before");
+            menu.Append(MoveAfter, sibling ? "Move after" : start ? "Move to last start" : "Move here as child");
+        }
+        menu.Append(Copy, sibling ? "Copy after as new node (no children)" : "Copy here as new node (no children)");
+        menu.Append(Link, sibling ? "Link after" : "Link here");
+        const int choice = conversationTree_->GetPopupMenuSelectionFromUser(menu);
+        if (choice == wxID_NONE) return;
+        const bool move = choice == MoveBefore || choice == MoveAfter;
+        const bool before = choice == MoveBefore;
+        const bool sameList = move && (sibling ?
+            link->owner == anchor->owner && link->ownerIndex == anchor->ownerIndex :
+            start || (link->owner != DlgLinkOwner::StartingList && link->ownerIndex == target->index));
+        if (sameList) {
+            auto position = sibling ? anchor->position + (before ? 0 : 1) : dialogue().linkCount(*link);
+            if (link->position < position) --position;
+            if (position == link->position) return;
+            mutate("Reorder dialogue choice", [&] {
+                dialogue().moveLink(*link, static_cast<int>(position) - static_cast<int>(link->position));
+                activeDocument().selectedNode = source;
+                activeDocument().selectedLink = DlgLinkRef{link->owner, link->ownerIndex, position};
+            });
+            return;
+        }
+        mutate(move ? "Move dialogue choice" : choice == Copy ? "Copy dialogue node" : "Link dialogue node", [&] {
+            auto doc = dialogue();
+            auto node = *source;
+            if (choice == Copy) node = doc.pasteNode(doc.copyNode(node));
+            const auto added = insertLink(node, target, anchor, before);
+            if (move) {
+                const auto wasDetached = doc.unreachableNodes();
+                doc.copyLinkProperties(*link, *added);
+                doc.removeLink(*link);
+                const auto detached = doc.unreachableNodes();
+                if (!std::binary_search(wasDetached.begin(), wasDetached.end(), node) &&
+                    std::binary_search(detached.begin(), detached.end(), node))
+                    throw std::runtime_error("Moving here would disconnect this branch from every start. Use Link here to keep both paths.");
+            }
+            activeDocument().selectedNode = node;
+            activeDocument().selectedLink = added;
+        });
     }
 
     void onTreeContextMenu(wxTreeEvent& event) {
@@ -6038,6 +6222,11 @@ private:
         menu.AppendSeparator();
         menu.Append(ID_CopyNode, "Copy Node")->Enable(activeDocument().selectedNode.has_value());
         menu.Append(ID_PasteNode, "Paste as New Node")->Enable(canPasteNode());
+        menu.Append(ID_PasteLink, "Paste as Link")->Enable(copiedLinkTarget().has_value());
+        menu.AppendSeparator();
+        if (activeDocument().selectedNode)
+            menu.Append(ID_Bookmark, bookmarked(*activeDocument().selectedNode) ? "Remove Bookmark" : "Bookmark Node");
+        menu.Append(ID_Bookmarks, "Bookmarks...");
         menu.AppendSeparator();
         menu.Append(ID_GoToIndex, "Go to Node Index...");
         menu.Append(ID_ExpandAll, "Expand All");
@@ -7142,6 +7331,11 @@ private:
     std::unordered_map<std::string, wxTreeItemId> conversationTreeItemsByKey_;
     wxWindow* conversationTreeRenderedDocumentPage_ = nullptr;
     std::optional<DlgNodeClipboard> nodeClipboard_;
+    std::size_t nextNodeId_ = 1;
+    std::size_t copiedId_ = 0;
+    std::optional<DlgNodeRef> draggedNode_;
+    std::optional<DlgLinkRef> draggedLink_;
+    std::size_t draggedId_ = 0;
     std::vector<std::size_t> renderedConversationTopology_;
     std::size_t conversationViewportGeneration_ = 0;
     bool conversationViewportRestorePending_ = false;

@@ -1015,7 +1015,11 @@ void DlgDocument::moveLink(DlgLinkRef ref, int delta) {
     if (!list || ref.position >= list->count()) throw std::out_of_range("Dialogue link does not exist.");
     const std::ptrdiff_t target = static_cast<std::ptrdiff_t>(ref.position) + delta;
     if (target < 0 || target >= static_cast<std::ptrdiff_t>(list->count())) return;
-    std::swap(list->allStructs()[ref.position], list->allStructs()[static_cast<std::size_t>(target)]);
+    if (!delta) return;
+    auto source = list->allStructs().begin() + static_cast<std::ptrdiff_t>(ref.position);
+    auto destination = source + delta;
+    if (delta > 0) std::rotate(source, source + 1, destination + 1);
+    else std::rotate(destination, source, source + 1);
     reindexList(*list);
     markDirty();
 }
