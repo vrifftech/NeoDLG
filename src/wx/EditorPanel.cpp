@@ -11,6 +11,8 @@
 #include "neodlg/patcher/DlgPatcher.hpp"
 
 #include "NeoDlgDialogs.hpp"
+#include "DialogueSearch.hpp"
+#include <neoshared/bif/LooseArchiveCatalog.hpp>
 #include "DlgTreeViewState.hpp"
 #include "DlgAudioPreview.hpp"
 
@@ -1858,6 +1860,7 @@ enum : int {
     ID_Validate,
     ID_ConversationPreview,
     ID_FindNext,
+    ID_SearchDialogues,
     ID_ImportXml,
     ID_ImportJson,
     ID_ExportXml,
@@ -2259,6 +2262,7 @@ private:
         edit->AppendSeparator();
         edit->Append(ID_Find, "&Find...\tCtrl-F");
         edit->Append(ID_FindNext, "Find &Next\tF3");
+        edit->Append(ID_SearchDialogues, "Find and Replace in Dialogues...\tCtrl-H");
         edit->Append(ID_GoToIndex, "Go to Node &Index...\tCtrl-G");
         edit->Append(ID_Bookmark, "Toggle Bookmark\tCtrl-B");
         edit->Append(ID_Bookmarks, "Bookmarks...\tCtrl-Shift-B");
@@ -2332,6 +2336,7 @@ private:
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onCopyNode, this, ID_CopyNode);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onPasteNode, this, ID_PasteNode);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onFocusFind, this, ID_Find);
+        Bind(wxEVT_MENU, [this](wxCommandEvent&) { searchDialogues(); }, ID_SearchDialogues);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onGoToIndex, this, ID_GoToIndex);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { expandDialogueTree(true); }, ID_ExpandAll);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { expandDialogueTree(false); }, ID_FoldAll);
@@ -4414,9 +4419,8 @@ private:
         }
     }
 
-    neogames::ResourceGameContext dialogueGameContext() const {
+    static neogames::ResourceGameContext dialogueGameContext(DlgFlavor flavor) {
         neogames::ResourceGameContext context;
-        const DlgFlavor flavor = dialogue().flavor();
         if (flavor == DlgFlavor::JadeEmpire) {
             context.definitiveGame = neogames::GameId::JadeEmpire;
         } else if (flavor == DlgFlavor::Kotor2) {
@@ -4432,7 +4436,7 @@ private:
 
     void tryLoadResolvedTlkForPath(const std::filesystem::path& path) {
         if (activeDocument().tlkManuallySelected) return;
-        const auto resolution = neogames::resolver().resolveContext(path, dialogueGameContext());
+        const auto resolution = neogames::resolver().resolveContext(path, dialogueGameContext(dialogue().flavor()));
         activeDocument().resolvedGame = resolution.game;
         if (resolution.tlkPath.empty()) {
             if (resolution.ambiguous) activeDocument().tlkAutoLoadWarning = resolution.diagnostic;
@@ -4976,6 +4980,123 @@ private:
         if (issue->node) selectSemanticNode(*issue->node, issue->link);
     }
 
+    void searchDialogues() {
+        if (!hasActiveDocument() || !applyPendingInspector()) return;
+        struct Source {
+            std::optional<std::size_t> tab;
+            neoshared::ResourceDocument archive;
+        };
+        std::vector<Source> sources;
+        const auto collect = [&](neodlggui::DialogueSearch& search, int scope) {
+            sources.clear();
+            const auto scanTab = [&](std::size_t i) {
+                const auto& tab = documents_.at(i);
+                const auto title = tabDisplayName(tab) + " (tab " + std::to_string(i + 1) + ")";
+                search.scan(sources.size(), wxui::toWx(title), *tab.model, tab.model->tlk());
+                sources.push_back({i, {}});
+            };
+            if (scope == 0) scanTab(activeDocumentIndex_);
+            else if (scope == 1) {
+                for (std::size_t i = 0; i < documents_.size(); ++i)
+                    if (documents_[i].model->loaded()) scanTab(i);
+            }
+#if !defined(__EMSCRIPTEN__)
+            else {
+                const auto paths = wxui::chooseOpenFiles(&search, "Choose module archives",
+                    "Module archives (*.mod, *.rim, *.erf)|*.mod;*.rim;*.erf;*.MOD;*.RIM;*.ERF");
+                if (paths.empty()) return false;
+                neoshared::bif::LooseArchiveCatalog catalog;
+                if (!catalog.openFiles(paths.front().parent_path(), paths)) throw std::runtime_error(catalog.lastError());
+                std::map<std::filesystem::path, neotlk::TlkLookup> tables;
+                for (const auto& owner : catalog.archives()) {
+                    const auto path = neoshared::genericPathToUtf8(owner.resolvedPath);
+                    if (!owner.valid) throw std::runtime_error("Cannot read " + path);
+                    for (auto index : owner.resourceIndices) {
+                        const auto& item = catalog.resources().at(index);
+                        if (item.type != 2029) continue;
+                        neoshared::ResourceDocument resource;
+                        resource.sourcePath = owner.resolvedPath;
+                        resource.protectedInputs = {owner.resolvedPath};
+                        resource.fileName = item.fileName();
+                        resource.type = item.type;
+                        resource.identity = "neodlg:archive:" + path + ":" + std::to_string(item.archiveResourceIndex)
+                            + ":" + resource.fileName;
+                        resource.sourceDescription = path + " :: " + resource.fileName + " (archive snapshot)";
+                        const auto open = std::find_if(documents_.begin(), documents_.end(), [&](const auto& tab) {
+                            return tab.resourceIdentity == resource.identity ||
+                                (!tab.resourceIdentity.empty() && lowerAscii(tab.untitledName) == lowerAscii(resource.fileName) &&
+                                 neoshared::sameResourcePath(tab.sourcePath, owner.resolvedPath));
+                        });
+                        if (open != documents_.end()) {
+                            scanTab(static_cast<std::size_t>(open - documents_.begin()));
+                            continue;
+                        }
+                        std::string error;
+                        if (!catalog.readResource(index, resource.bytes, error))
+                            throw std::runtime_error(resource.sourceDescription + ": " + error);
+                        GffModel candidate;
+                        neoshared::loadGffResource(resource, candidate, "DLG ");
+                        const auto resolution = neogames::resolver().resolveContext(owner.resolvedPath,
+                            dialogueGameContext(DlgDocument(candidate).flavor()));
+                        auto& talk = tables[resolution.tlkPath];
+                        if (search.wantsTalk() && !resolution.tlkPath.empty() && !talk.loaded()) talk.load(resolution.tlkPath);
+                        search.scan(sources.size(), wxui::toWx(resource.fileName + " (" +
+                            neoshared::pathToUtf8(owner.resolvedPath.filename()) + ")"), candidate, talk);
+                        sources.push_back({{}, std::move(resource)});
+                    }
+                }
+                if (sources.empty()) throw std::runtime_error("The selected archives contain no DLG resources.");
+            }
+#endif
+            return true;
+        };
+        auto* quick = activeSemanticFindText();
+        neodlggui::DialogueSearch dialog(this, darkMode_, quick ? quick->GetValue() : wxString{}, collect);
+        const auto activate = [&](std::size_t index) {
+            auto& source = sources.at(index);
+            if (source.tab) return selectDocumentTab(*source.tab);
+            if (!openResource(std::move(source.archive))) return false;
+            source.tab = activeDocumentIndex_;
+            return true;
+        };
+        try {
+            const auto result = dialog.ShowModal();
+            if (result == wxID_OK) {
+                const auto& hit = *dialog.chosen;
+                if (!activate(hit.file)) return;
+                showSemanticWorkspace();
+                selectSemanticNode(hit.node, hit.link);
+            } else if (result == wxID_APPLY) {
+                // Validate every encoding before changing any of the open conversations.
+                for (const auto& [file, hits] : dialog.changes) {
+                    if (!activate(file)) return;
+                    for (const auto& hit : hits) {
+                        const auto line = dialogue().text(hit.node);
+                        const auto& local = line.localStrings.at(*hit.substring);
+                        const auto lang = local.stringid / 2;
+                        const auto replacement = wxui::toStd(hit.replacement);
+                        if (decodeGffText(encodeGffText(replacement, lang), lang) != replacement)
+                            throw std::runtime_error("Replacement cannot be encoded for " + wxui::toStd(hit.field));
+                    }
+                }
+                for (const auto& [file, hits] : dialog.changes) {
+                    if (!activate(file)) return;
+                    if (!mutate("Replace dialogue text", [&] {
+                        auto doc = dialogue();
+                        for (const auto& hit : hits) {
+                            auto& text = dynamic_cast<GffLocalizedStringField&>(*doc.node(hit.node)->GetFieldByLabel("Text"));
+                            const auto index = *hit.substring;
+                            text.SetString(static_cast<int>(index), encodeGffText(wxui::toStd(hit.replacement),
+                                           text.substrings.at(index).stringid / 2));
+                        }
+                        doc.markDirty();
+                    })) return;
+                }
+                setModuleStatusText("Replaced embedded text in " + std::to_string(dialog.changes.size()) + " dialogue(s). Undo per tab.");
+            }
+        } catch (const std::exception& ex) { wxui::showError(this, ex); }
+    }
+
     void onFocusFind(wxCommandEvent&) {
         if (!hasActiveDocument()) return;
         auto* control = activeDocument().workspaceView == WorkspaceView::Raw
@@ -5044,7 +5165,7 @@ private:
             audioPreview_.play(*resource);
 #else
             const auto resolution = neogames::resolver().resolveContext(
-                documentFilename(activeDocument()), dialogueGameContext());
+                documentFilename(activeDocument()), dialogueGameContext(dialogue().flavor()));
             if (!resolution.installation)
                 throw std::runtime_error("Select this dialogue's game installation to preview audio. " + resolution.diagnostic);
             audioPreview_.play(resolution.installation->installPath, resref);
