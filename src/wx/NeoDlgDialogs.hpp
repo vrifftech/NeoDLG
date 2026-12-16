@@ -5,7 +5,9 @@
 
 #include "NeoWxUi.hpp"
 
+#include <wx/accel.h>
 #include <wx/listctrl.h>
+#include <wx/wupdlock.h>
 #include <wx/choice.h>
 #include <wx/radiobut.h>
 #include <wx/srchctrl.h>
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,6 +27,81 @@
 namespace neodlggui {
 
 using neodlg::DlgNodeRef;
+
+inline void showKeyboardShortcuts(wxWindow* parent, wxMenuBar& bar, bool darkMode) {
+    wxDialog dialog(parent, wxID_ANY, "Keyboard Shortcuts", wxDefaultPosition, wxDefaultSize,
+                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    const int gap = dialog.FromDIP(10);
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* filter = new wxSearchCtrl(&dialog, wxID_ANY);
+    filter->SetDescriptiveText("Filter by shortcut, command or location");
+    filter->ShowCancelButton(true);
+    layout->Add(filter, 0, wxEXPAND | wxALL, gap);
+    auto* list = new wxListCtrl(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES);
+    list->AppendColumn("Shortcut");
+    list->AppendColumn("Command");
+    list->AppendColumn("Where");
+    layout->Add(list, 1, wxEXPAND | wxLEFT | wxRIGHT, gap);
+    layout->Add(new wxButton(&dialog, wxID_CANCEL, "Close"), 0, wxALIGN_RIGHT | wxALL, gap);
+    dialog.SetSizer(layout);
+
+    struct Shortcut { wxString keys, command, where; };
+    std::vector<Shortcut> rows;
+    // Read live commands so changes to menu bindings appear here automatically.
+    const auto collect = [&](auto&& self, wxMenu& menu, const wxString& path) -> void {
+        for (auto* item : menu.GetMenuItems()) {
+            if (item->IsSeparator()) continue;
+            const wxString label = item->GetItemLabelText();
+            if (auto* child = item->GetSubMenu()) {
+                self(self, *child, path + " / " + label);
+            } else if (std::unique_ptr<wxAcceleratorEntry> key{item->GetAccel()}) {
+                rows.push_back({key->ToString(), label, path});
+            }
+        }
+    };
+    for (std::size_t i = 0; i < bar.GetMenuCount(); ++i)
+        collect(collect, *bar.GetMenu(i), bar.GetMenuLabelText(i));
+
+    // These local bindings are handled by controls, outside the menu bar.
+    rows.push_back({"Ctrl + Mouse wheel", "Adjust text size", "Main window"});
+    rows.push_back({"Enter", "Find next match", "Quick find"});
+    rows.push_back({"Enter", "Jump to the original node", "Linked tree node"});
+    rows.push_back({"Enter", "Go to the entered index", "Go to Node Index"});
+    rows.push_back({"Enter", "Accept the selected node", "Link Existing Node"});
+    rows.push_back({"Enter", "Find all matches", "Find and Replace fields"});
+    rows.push_back({"Enter", "Go to the selected match", "Search results"});
+    rows.push_back({"Enter", "Edit the selected animation", "Single panel animations"});
+    rows.push_back({"Enter", "Edit a value or expand / collapse", "GFF tree"});
+    rows.push_back({"Enter", "Insert the selected token", "Token picker"});
+    rows.push_back({"Up / Down", "Resize by one line", "Text resize grip"});
+    rows.push_back({"Page Up / Page Down", "Resize by four lines", "Text resize grip"});
+    rows.push_back({"Home", "Reset height", "Text resize grip"});
+    rows.push_back({"Esc", "End resizing", "Text resize grip"});
+    rows.push_back({"Tab / Shift+Tab", "Focus next / previous control", "Text resize grip"});
+
+    const auto refresh = [filter, list, rows = std::move(rows)] {
+        wxWindowUpdateLocker lock(list);
+        list->DeleteAllItems();
+        const wxString query = filter->GetValue().Lower().Trim().Trim(false);
+        for (const auto& row : rows) {
+            if (!query.empty() && !(row.keys + " " + row.command + " " + row.where).Lower().Contains(query)) continue;
+            const auto index = list->InsertItem(list->GetItemCount(), row.keys);
+            list->SetItem(index, 1, row.command);
+            list->SetItem(index, 2, row.where);
+        }
+    };
+    refresh();
+    for (int i = 0; i < 3; ++i) list->SetColumnWidth(i, wxLIST_AUTOSIZE);
+    filter->Bind(wxEVT_TEXT, [refresh](wxCommandEvent&) { refresh(); });
+    filter->Bind(wxEVT_SEARCH_CANCEL, [filter](wxCommandEvent&) { filter->Clear(); });
+    dialog.SetSize(dialog.FromDIP(wxSize(690, 570)));
+    wxui::constrainWindowToDisplay(dialog);
+    wxui::applyTheme(&dialog, darkMode);
+    dialog.CentreOnParent();
+    filter->SetFocus();
+    dialog.ShowModal();
+}
 
 class NodeIndexDialog final : public wxDialog {
 public:

@@ -1900,6 +1900,7 @@ enum class WorkspaceView {
 
 constexpr int ID_ModuleExit = wxID_HIGHEST + 13450;
 constexpr int ID_ModuleAbout = wxID_HIGHEST + 13451;
+constexpr int ID_KeyboardShortcuts = wxID_HIGHEST + 13452;
 constexpr int kRecentFileBaseId = wxID_HIGHEST + 13500;
 constexpr int kClearRecentFilesId = kRecentFileBaseId + neosettings::kMaxRecentFiles;
 
@@ -2300,9 +2301,6 @@ private:
         view->Append(ID_FontReset, "Reset Text Size\tCtrl+0");
         }
 
-        auto* help = new wxMenu;
-        help->Append(ID_ModuleAbout, "&About NeoDLG");
-
         auto* bar = new wxMenuBar;
         bar->Append(file, "&File");
         bar->Append(edit, "&Edit");
@@ -2310,7 +2308,16 @@ private:
         bar->Append(importMenu, "&Import");
         bar->Append(exportMenu, "E&xport");
         bar->Append(view, "&View");
-        if (!context_.embedded) bar->Append(help, "&Help"); else delete help;
+        if (!context_.embedded) {
+            auto* help = new wxMenu;
+            help->Append(ID_KeyboardShortcuts, "&Keyboard Shortcuts...\tF1");
+            help->AppendSeparator();
+            help->Append(ID_ModuleAbout, "&About NeoDLG");
+            bar->Append(help, "&Help");
+            Bind(wxEVT_MENU, [this, bar](wxCommandEvent&) {
+                neodlggui::showKeyboardShortcuts(this, *bar, darkMode_);
+            }, ID_KeyboardShortcuts);
+        }
         setModuleMenus(bar);
 
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { newDocument(DlgFlavor::Kotor); }, ID_NewK1);
