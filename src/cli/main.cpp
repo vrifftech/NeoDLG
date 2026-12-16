@@ -1,4 +1,6 @@
 #include "core/AppModel.hpp"
+#include "neodlg/model/DlgDocument.hpp"
+#include <neoshared/ResourceDocument.hpp>
 #include "TabularData.hpp"
 #include "core/GffJson.hpp"
 #include "core/Version.hpp"
@@ -32,6 +34,7 @@ void usage(std::ostream& out) {
         << "  neodlg-cli import <output-dlg> <xml|json> <input-document>\n"
         << "  neodlg-cli diff-tslpatcher <original-dlg> <modified-input> <output-dir|fragment.ini> [--modified-format xml|json|dlg|gff|kotor|native|auto] [--package|--fragment] [--patch-mode dynamic|replace] [--filename name] [--ini installer.ini] [--destination override|Modules\\module.mod] [--allow-unsupported] [--generic-gff]\n"
         << "  neodlg-cli diff-tslpatcher-import <original-dlg> <modified-input> <xml|json|dlg|gff|kotor|native|auto> <output-dir|fragment.ini> [--package|--fragment] [--patch-mode dynamic|replace] [--filename name] [--ini installer.ini] [--destination override|Modules\\module.mod] [--allow-unsupported] [--generic-gff]\n"
+        << "  neodlg-cli delete-unreachable <input-dlg> <output-dlg>\n"
         << "  neodlg-cli roundtrip <input-dlg> <output-dlg>\n"
         << "  neodlg-cli new <output-dlg> [file-type]\n"
         << "  neodlg-cli set-value <input-dlg> <output-dlg> <path> <value>\n"
@@ -406,6 +409,20 @@ int main(int argc, char** argv) {
                 loadGffFromImport(modified, originalPath, modifiedPath, options.modifiedFormat);
             auto project = makePatcherProject(original, modified, options, originalPath);
             writePatchOutput(project, output, options);
+            return 0;
+        }
+
+        if (command == "delete-unreachable") {
+            if (argc != 4) { usage(std::cerr); return 2; }
+            neoshared::checkResourceOutput(argv[3], {argv[2]});
+            GffModel model;
+            model.load(argv[2]);
+            neodlg::DlgDocument doc(model);
+            if (!doc.semanticallyEditable()) throw std::runtime_error("Expected an editable dialogue.");
+            const auto nodes = doc.unreachableNodes();
+            doc.deleteNodes(nodes);
+            model.save(argv[3]);
+            std::cout << "Deleted " << nodes.size() << " unreachable nodes.\n";
             return 0;
         }
 

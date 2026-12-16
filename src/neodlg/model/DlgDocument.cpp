@@ -1040,45 +1040,57 @@ void DlgDocument::copyLinkProperties(DlgLinkRef source, DlgLinkRef destination) 
     markDirty();
 }
 
-void DlgDocument::normalizeAllLinkIndicesAfterDelete(DlgNodeRef deleted) {
-    auto adjustList = [&](GffList* list, DlgNodeKind targetType) {
-        if (!list || targetType != deleted.kind) return;
-        auto& values = list->allStructs();
-        values.erase(std::remove_if(values.begin(), values.end(), [&](const std::unique_ptr<GffStruct>& item) {
-            if (!item) return true;
-            const std::uint32_t index = integralValue(item->GetFieldByLabel("Index"), 0xFFFFFFFFu);
-            return index == deleted.index;
-        }), values.end());
-        for (auto& item : values) {
-            if (!item) continue;
-            auto* index = dynamic_cast<GffUInt32Field*>(item->GetFieldByLabel("Index"));
-            if (index && index->value > deleted.index) --index->value;
-        }
-        reindexList(*list);
-    };
-
-    GffStruct* rootStruct = root();
-    adjustList(rootStruct ? findList(*rootStruct, "StartingList") : nullptr, DlgNodeKind::Entry);
-    GffList* entries = nodeList(DlgNodeKind::Entry);
-    if (entries) {
-        for (auto& entry : entries->allStructs()) {
-            if (entry) adjustList(findList(*entry, "RepliesList"), DlgNodeKind::Reply);
-        }
-    }
-    GffList* replies = nodeList(DlgNodeKind::Reply);
-    if (replies) {
-        for (auto& reply : replies->allStructs()) {
-            if (reply) adjustList(findList(*reply, "EntriesList"), DlgNodeKind::Entry);
-        }
-    }
+void DlgDocument::deleteNodeEverywhere(DlgNodeRef ref) {
+    deleteNodes({ref});
 }
 
-void DlgDocument::deleteNodeEverywhere(DlgNodeRef ref) {
-    GffList* list = nodeList(ref.kind);
-    if (!list || ref.index >= list->count()) throw std::out_of_range("Dialogue node does not exist.");
-    normalizeAllLinkIndicesAfterDelete(ref);
-    list->allStructs().erase(list->allStructs().begin() + static_cast<std::ptrdiff_t>(ref.index));
-    reindexList(*list);
+void DlgDocument::deleteNodes(const std::vector<DlgNodeRef>& nodes) {
+    if (nodes.empty()) return;
+    constexpr auto removed = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> entries(nodeCount(DlgNodeKind::Entry));
+    std::vector<std::size_t> replies(nodeCount(DlgNodeKind::Reply));
+    for (const auto ref : nodes)
+        (ref.kind == DlgNodeKind::Entry ? entries : replies).at(ref.index) = removed;
+
+    // Keep the original ordering and build both index maps before rewriting edges.
+    auto compact = [&](DlgNodeKind kind, std::vector<std::size_t>& indices) {
+        auto& rows = nodeList(kind)->allStructs();
+        std::size_t next = 0;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (indices[i] == removed) continue;
+            indices[i] = next;
+            if (next != i) {
+                rows[next] = std::move(rows[i]);
+                rows[next]->typeid_ = static_cast<std::uint32_t>(next);
+            }
+            ++next;
+        }
+        rows.resize(next);
+    };
+    compact(DlgNodeKind::Entry, entries);
+    compact(DlgNodeKind::Reply, replies);
+
+    auto remap = [&](GffList* links, const std::vector<std::size_t>& indices) {
+        if (!links) return;
+        auto& rows = links->allStructs();
+        const auto end = std::remove_if(rows.begin(), rows.end(), [&](const auto& row) {
+            auto* field = row->GetFieldByLabel("Index");
+            const auto old = integralValue(field, 0xFFFFFFFFu);
+            if (old >= indices.size()) return false; // Leave pre-existing invalid references visible.
+            if (indices[old] == removed) return true;
+            if (indices[old] != old) setExistingFieldValue(*field, std::to_string(indices[old]));
+            return false;
+        });
+        if (end != rows.end()) {
+            rows.erase(end, rows.end());
+            reindexList(*links);
+        }
+    };
+    remap(findList(*root(), "StartingList"), entries);
+    for (auto& entry : nodeList(DlgNodeKind::Entry)->allStructs())
+        remap(findList(*entry, "RepliesList"), replies);
+    for (auto& reply : nodeList(DlgNodeKind::Reply)->allStructs())
+        remap(findList(*reply, "EntriesList"), entries);
     markDirty();
 }
 

@@ -1848,6 +1848,7 @@ enum : int {
     ID_FoldAll,
     ID_RemoveLink,
     ID_DeleteNode,
+    ID_DeleteUnreachable,
     ID_MoveLinkUp,
     ID_MoveLinkDown,
     ID_ConversationProperties,
@@ -2252,6 +2253,7 @@ private:
         dialogueMenu->Append(ID_ConversationProperties, "Conversation &Properties...");
         dialogueMenu->Append(ID_EditLocalizedText, "Edit Localized Text and Tokens...");
         dialogueMenu->Append(ID_Validate, "&Validate Dialogue...");
+        dialogueMenu->Append(ID_DeleteUnreachable, "Delete All Unreachable Nodes...");
 
         auto* importMenu = new wxMenu;
         importMenu->Append(ID_ImportXml, "Import XML...");
@@ -2328,6 +2330,10 @@ private:
         }, ID_PasteNode);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onRemoveLink, this, ID_RemoveLink);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onDeleteNode, this, ID_DeleteNode);
+        Bind(wxEVT_MENU, &NeoDLGPanelImpl::onDeleteUnreachable, this, ID_DeleteUnreachable);
+        Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+            event.Enable(hasActiveDocument() && dialogue().semanticallyEditable());
+        }, ID_DeleteUnreachable);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { moveSelectedLink(-1); }, ID_MoveLinkUp);
         Bind(wxEVT_MENU, [this](wxCommandEvent&) { moveSelectedLink(1); }, ID_MoveLinkDown);
         Bind(wxEVT_MENU, &NeoDLGPanelImpl::onFindNext, this, ID_FindNext);
@@ -4786,8 +4792,33 @@ private:
             " from the node list and remove all " + std::to_string(incoming) +
             " incoming links?\nIts " + std::to_string(outgoing) + " outgoing links will also be removed.";
         if (!wxui::confirm(this, "Delete Node Everywhere", message)) return;
-        mutate("Delete dialogue node", [this, ref]() {
-            dialogue().deleteNodeEverywhere(ref);
+        deleteNodes({ref}, "Delete dialogue node");
+    }
+
+    void onDeleteUnreachable(wxCommandEvent&) {
+        if (!hasActiveDocument() || !applyPendingInspector() || !dialogue().semanticallyEditable()) return;
+        const auto doc = dialogue();
+        const auto nodes = doc.unreachableNodes();
+        if (nodes.empty()) {
+            wxui::showMessage(this, "Delete Unreachable Nodes", "All nodes are reachable from the starting list.");
+            return;
+        }
+        const auto entries = static_cast<std::size_t>(std::count_if(nodes.begin(), nodes.end(),
+            [](DlgNodeRef ref) { return ref.kind == DlgNodeKind::Entry; }));
+        const bool all = nodes.size() == doc.nodeCount(DlgNodeKind::Entry) + doc.nodeCount(DlgNodeKind::Reply);
+        std::string message = "Unreachable entries: " + std::to_string(entries) +
+            "\nUnreachable replies: " + std::to_string(nodes.size() - entries) +
+            "\n\nThis includes disconnected branches and cycles.";
+        if (all) message += "\nNo valid starting link exists. This will empty the entire dialogue.";
+        message += "\n\nDynamic patcher instructions cannot delete existing nodes. Save the full DLG or use Complete modified DLG replacement."
+                   "\n\nDelete all unreachable nodes in this dialogue?";
+        if (wxui::confirm(this, "Delete Unreachable Nodes", message))
+            deleteNodes(nodes, "Delete unreachable nodes");
+    }
+
+    void deleteNodes(const std::vector<DlgNodeRef>& nodes, const std::string& description) {
+        mutate(description, [&]() {
+            dialogue().deleteNodes(nodes);
             activeDocument().selectedNode.reset();
             activeDocument().selectedLink.reset();
         });
@@ -5982,6 +6013,11 @@ private:
         }
 
         wxMenu menu;
+        if (item.IsOk() && conversationTreeItemKey(item) == "conversation/unreachable") {
+            menu.Append(ID_DeleteUnreachable, "Delete All Unreachable Nodes...");
+            PopupMenu(&menu);
+            return;
+        }
         if (!activeDocument().selectedNode) {
             menu.Append(ID_AddStartingEntry, "Add Starting Entry");
             menu.Append(ID_LinkExisting, "Link Existing Starting Entry...");

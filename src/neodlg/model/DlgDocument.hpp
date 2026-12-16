@@ -188,6 +188,7 @@ public:
     void moveLink(DlgLinkRef ref, int delta);
     void copyLinkProperties(DlgLinkRef source, DlgLinkRef destination);
     void deleteNodeEverywhere(DlgNodeRef ref);
+    void deleteNodes(const std::vector<DlgNodeRef>& nodes);
 
     std::vector<DlgAnimation> animations(DlgNodeRef ref) const;
     void replaceAnimations(DlgNodeRef ref, const std::vector<DlgAnimation>& values);
@@ -217,7 +218,6 @@ private:
     void clearClonedNode(GffStruct& structure, DlgNodeKind kind) const;
     void assignFreshNodeId(GffStruct& structure);
     void reindexList(GffList& list) const;
-    void normalizeAllLinkIndicesAfterDelete(DlgNodeRef deleted);
 
     static DlgNodeKind childKind(DlgNodeKind parent);
     static DlgNodeKind targetKind(DlgLinkOwner owner);
