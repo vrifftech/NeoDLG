@@ -1,6 +1,6 @@
 #pragma once
 
-#define NEODLG_VERSION_STRING "1.1.11"
+#define NEODLG_VERSION_STRING "1.2.1"
 
 namespace neodlg {
 
